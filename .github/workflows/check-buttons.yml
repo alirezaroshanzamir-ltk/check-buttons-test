@@ -1,0 +1,59 @@
+name: Check buttons
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+  check_run:
+    types: [requested_action]
+
+permissions:
+  checks: write
+  contents: read
+
+jobs:
+  create:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create the gate check with buttons
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data } = await github.rest.checks.create({
+              ...context.repo,
+              name: 'CMP e2e / QA',
+              head_sha: context.payload.pull_request.head.sha,
+              status: 'in_progress',
+              output: {
+                title: 'Waiting for a QA run',
+                summary: 'Deploy to QA, then click Run on QA. Accept results or Skip passes the gate.',
+              },
+              actions: [
+                { label: 'Run on QA', identifier: 'run', description: 'Run all QA scenarios' },
+                { label: 'Accept results', identifier: 'accept', description: 'Pass after review' },
+                { label: 'Skip', identifier: 'skip', description: 'Not needed for this PR' },
+              ],
+            });
+            core.info(`Created check run ${data.id} owned by app ${data.app.slug}`);
+
+  handle:
+    if: github.event_name == 'check_run'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record the clicked button
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const action = context.payload.requested_action.identifier;
+            const checkRun = context.payload.check_run;
+            core.info(`Button ${action} clicked by ${context.actor} on check run ${checkRun.id} (${checkRun.name})`);
+            await github.rest.checks.update({
+              ...context.repo,
+              check_run_id: checkRun.id,
+              status: 'completed',
+              conclusion: 'success',
+              output: {
+                title: `${action} clicked by ${context.actor}`,
+                summary: `The ${action} button reached the workflow, and the workflow updated this check.`,
+              },
+            });
