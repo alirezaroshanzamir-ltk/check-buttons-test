@@ -96,19 +96,19 @@ jobs:
               ].join('\n'),
             });
 
-  manual:
-    name: Pass manually
+  request:
+    name: Request a manual pass
     if: >-
       github.event.action == 'labeled'
       && (github.event.label.name == 'cmp-e2e-accept' || github.event.label.name == 'cmp-e2e-skip')
     runs-on: ubuntu-latest
     steps:
-      - name: Remove the label and pass the gate
+      - name: Remove the label and wait for review
         uses: actions/github-script@v7
         with:
           script: |
             const label = context.payload.label.name;
-            const verb = label === 'cmp-e2e-accept' ? 'Accepted' : 'Skipped';
+            const verb = label === 'cmp-e2e-accept' ? 'Accept' : 'Skip';
             await github.rest.issues.removeLabel({
               ...context.repo,
               issue_number: context.payload.pull_request.number,
@@ -117,12 +117,40 @@ jobs:
             await github.rest.repos.createCommitStatus({
               ...context.repo,
               sha: context.payload.pull_request.head.sha,
+              state: 'pending',
+              context: process.env.STATUS_CONTEXT,
+              description: `${verb} requested by ${context.actor}; waiting for review.`,
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });
+
+  approve:
+    name: Pass manually
+    needs: request
+    runs-on: ubuntu-latest
+    # Required reviewers for cmp-e2e-signoff are configured in the repository settings.
+    environment: cmp-e2e-signoff
+    steps:
+      - name: Pass the gate with the approver's name
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const verb = context.payload.label.name === 'cmp-e2e-accept' ? 'Accepted' : 'Skipped';
+            const { data: approvals } = await github.rest.actions.getReviewsForRun({
+              ...context.repo,
+              run_id: context.runId,
+            });
+            const approval = approvals.find((review) => review.state === 'approved');
+            const approver = approval ? approval.user.login : 'unknown';
+            const note = approval && approval.comment ? ` Comment: ${approval.comment}` : '';
+            await github.rest.repos.createCommitStatus({
+              ...context.repo,
+              sha: context.payload.pull_request.head.sha,
               state: 'success',
               context: process.env.STATUS_CONTEXT,
-              description: `${verb} by ${context.actor}.`,
+              description: `${verb} by ${context.actor}, approved by ${approver}.`.slice(0, 140),
             });
             await github.rest.issues.createComment({
               ...context.repo,
               issue_number: context.payload.pull_request.number,
-              body: `**CMP e2e QA gate ${verb.toLowerCase()}** by @${context.actor} for ${context.payload.pull_request.head.sha.slice(0, 7)}.`,
+              body: `**CMP e2e QA gate ${verb.toLowerCase()}** for ${context.payload.pull_request.head.sha.slice(0, 7)}: requested by @${context.actor}, approved by @${approver}.${note}`,
             });
