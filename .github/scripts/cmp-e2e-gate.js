@@ -2,7 +2,7 @@ const STATUS_CONTEXT = 'CMP e2e / QA';
 const START = '<!-- cmp-e2e-gate:start -->';
 const END = '<!-- cmp-e2e-gate:end -->';
 const NOTE_MARKER = '<!-- cmp-e2e-gate:note -->';
-const NOTE_PATTERN = /<!-- cmp-e2e-gate:note --> \*\*Last action:\*\* (.*)/;
+const NOTE_PATTERN = /<!-- cmp-e2e-gate:note -->\n\*\*Last action:\*\* (.*)/;
 const CASE_PREFIX = 'case ';
 const RUN_URL_PATTERN = /\/actions\/runs\/(\d+)/;
 
@@ -60,7 +60,7 @@ function actionLine(phase, id) {
     return `- [ ] <!-- action:${id} --> ${ACTIONS[id]}`;
   }
   const mark = PHASES[phase].done === id ? '✔️' : '🚫';
-  return `- ${mark} ${plain(ACTIONS[id])}: ${reason}.`;
+  return `${mark} ${plain(ACTIONS[id])}: ${reason}.`;
 }
 
 const RESULTS = {
@@ -195,11 +195,12 @@ function render(sha, live, note) {
   lines.push(
     '',
     '**Actions:** tick one. Every tick resets once the gate handles it.',
-    '',
-    ...Object.keys(ACTIONS).map((id) => actionLine(live.phase, id)),
+    // Separate blocks keep the unavailable lines from becoming bulleted list items.
+    ...Object.keys(ACTIONS).flatMap((id) => ['', actionLine(live.phase, id)]),
   );
   if (note) {
-    lines.push('', `${NOTE_MARKER} **Last action:** ${note}`);
+    // A line that starts with an HTML comment is shown as raw HTML, so the marker gets its own line.
+    lines.push('', NOTE_MARKER, `**Last action:** ${note}`);
   }
   lines.push(END);
   return lines.join('\n');
