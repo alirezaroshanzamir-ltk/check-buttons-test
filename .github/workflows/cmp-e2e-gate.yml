@@ -2,13 +2,18 @@ name: CMP e2e gate
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize, labeled]
+    types: [opened, reopened, synchronize, ready_for_review]
 
 permissions:
+  actions: write
   contents: read
-  statuses: write
   issues: write
   pull-requests: write
+  statuses: write
+
+concurrency:
+  group: cmp-e2e-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 env:
   STATUS_CONTEXT: CMP e2e / QA
@@ -16,7 +21,6 @@ env:
 jobs:
   reset:
     name: Wait for a QA run
-    if: github.event.action != 'labeled'
     runs-on: ubuntu-latest
     steps:
       - name: Mark the gate pending for this commit
@@ -28,32 +32,27 @@ jobs:
               sha: context.payload.pull_request.head.sha,
               state: 'pending',
               context: process.env.STATUS_CONTEXT,
-              description: 'Deploy to QA, then add the cmp-e2e-run label.',
+              description: 'Deploy to QA, then approve Run on QA or Pass manually.',
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
             });
 
   run:
     name: Run on QA
-    if: github.event.action == 'labeled' && github.event.label.name == 'cmp-e2e-run'
+    needs: reset
     runs-on: ubuntu-latest
-    concurrency:
-      group: cmp-e2e-run-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
+    # Required reviewers for both environments are configured in the repository settings.
+    environment: cmp-e2e-qa
     steps:
-      - name: Remove the label and mark the gate running
+      - name: Mark the gate running
         uses: actions/github-script@v7
         with:
           script: |
-            await github.rest.issues.removeLabel({
-              ...context.repo,
-              issue_number: context.payload.pull_request.number,
-              name: 'cmp-e2e-run',
-            });
             await github.rest.repos.createCommitStatus({
               ...context.repo,
               sha: context.payload.pull_request.head.sha,
               state: 'pending',
               context: process.env.STATUS_CONTEXT,
-              description: `Running on QA, started by ${context.actor}.`,
+              description: 'Running on QA.',
               target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
             });
       - name: Checkout the PR head
@@ -67,7 +66,6 @@ jobs:
           sleep 20
           echo "result=$(cat fake-result.txt)" >> "$GITHUB_OUTPUT"
       - name: Report the result
-        if: always()
         uses: actions/github-script@v7
         env:
           RESULT: ${{ steps.fake.outputs.result }}
@@ -82,7 +80,7 @@ jobs:
               context: process.env.STATUS_CONTEXT,
               description: passed
                 ? 'All QA scenarios passed.'
-                : 'Some QA scenarios failed. Review, then fix or add cmp-e2e-accept.',
+                : 'Some QA scenarios failed. Fix them, or approve Pass manually.',
               target_url: runUrl,
             });
             await github.rest.issues.createComment({
@@ -92,65 +90,52 @@ jobs:
                 `**CMP e2e QA run ${passed ? 'passed' : 'failed'}** for ${context.payload.pull_request.head.sha.slice(0, 7)}.`,
                 '',
                 `[Run and evidence](${runUrl}). In the real workflow this lists every case and its verdict.`,
-                passed ? '' : 'If the failures are acceptable after review, add the `cmp-e2e-accept` label.',
+                passed ? '' : 'To accept these results after review, approve **Pass manually** in the same run.',
               ].join('\n'),
             });
+            if (passed) {
+              // Clears the Pass manually job that is still waiting for review.
+              await github.rest.actions.cancelWorkflowRun({ ...context.repo, run_id: context.runId });
+            }
 
-  request:
-    name: Request a manual pass
-    if: >-
-      github.event.action == 'labeled'
-      && (github.event.label.name == 'cmp-e2e-accept' || github.event.label.name == 'cmp-e2e-skip')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Remove the label and wait for review
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const label = context.payload.label.name;
-            const verb = label === 'cmp-e2e-accept' ? 'Accept' : 'Skip';
-            await github.rest.issues.removeLabel({
-              ...context.repo,
-              issue_number: context.payload.pull_request.number,
-              name: label,
-            });
-            await github.rest.repos.createCommitStatus({
-              ...context.repo,
-              sha: context.payload.pull_request.head.sha,
-              state: 'pending',
-              context: process.env.STATUS_CONTEXT,
-              description: `${verb} requested by ${context.actor}; waiting for review.`,
-              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-            });
-
-  approve:
+  pass:
     name: Pass manually
-    needs: request
+    needs: reset
     runs-on: ubuntu-latest
-    # Required reviewers for cmp-e2e-signoff are configured in the repository settings.
     environment: cmp-e2e-signoff
     steps:
       - name: Pass the gate with the approver's name
         uses: actions/github-script@v7
         with:
           script: |
-            const verb = context.payload.label.name === 'cmp-e2e-accept' ? 'Accepted' : 'Skipped';
-            const { data: approvals } = await github.rest.actions.getReviewsForRun({
+            const sha = context.payload.pull_request.head.sha;
+            const { data: combined } = await github.rest.repos.getCombinedStatusForRef({
+              ...context.repo,
+              ref: sha,
+            });
+            const current = combined.statuses.find((status) => status.context === process.env.STATUS_CONTEXT);
+            const verb = current && current.state === 'failure' ? 'Failed results accepted' : 'QA run skipped';
+            const { data: reviews } = await github.rest.actions.getReviewsForRun({
               ...context.repo,
               run_id: context.runId,
             });
-            const approval = approvals.find((review) => review.state === 'approved');
+            const approval = reviews.find(
+              (review) => review.state === 'approved'
+                && review.environments.some((environment) => environment.name === 'cmp-e2e-signoff'),
+            );
             const approver = approval ? approval.user.login : 'unknown';
             const note = approval && approval.comment ? ` Comment: ${approval.comment}` : '';
             await github.rest.repos.createCommitStatus({
               ...context.repo,
-              sha: context.payload.pull_request.head.sha,
+              sha,
               state: 'success',
               context: process.env.STATUS_CONTEXT,
-              description: `${verb} by ${context.actor}, approved by ${approver}.`.slice(0, 140),
+              description: `${verb}, approved by ${approver}.`.slice(0, 140),
             });
             await github.rest.issues.createComment({
               ...context.repo,
               issue_number: context.payload.pull_request.number,
-              body: `**CMP e2e QA gate ${verb.toLowerCase()}** for ${context.payload.pull_request.head.sha.slice(0, 7)}: requested by @${context.actor}, approved by @${approver}.${note}`,
+              body: `**CMP e2e QA gate passed manually** for ${sha.slice(0, 7)}: ${verb.toLowerCase()}, approved by @${approver}.${note}`,
             });
+            // Clears the Run on QA job if it is still waiting for review.
+            await github.rest.actions.cancelWorkflowRun({ ...context.repo, run_id: context.runId });
