@@ -1,40 +1,155 @@
-name: CMP e2e gate
+name: CMP e2e QA gate
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
+    types: [opened, synchronize, reopened]
 
 permissions:
   actions: write
   contents: read
   issues: write
-  pull-requests: write
+  pull-requests: read
   statuses: write
 
-concurrency:
-  group: cmp-e2e-gate-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+env:
+  # The demo has one account, so it may skip or accept its own PR. Set to 'false' to require a second person.
+  ALLOW_SELF_PASS: 'true'
 
 jobs:
-  reset:
-    name: Wait for a QA result
+  gate:
+    name: Gate status
+    if: github.run_attempt == 1
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout the gate script
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
-          sparse-checkout: .github/scripts
           persist-credentials: false
-      - name: Reset the gate for this commit
+      - name: Wait for someone to run or skip the QA tests
         uses: actions/github-script@v7
         with:
           retries: 5
           script: |
-            const gate = require('./.github/scripts/cmp-e2e-gate.js');
-            await gate.resetForCommit(
-              github,
-              context,
-              context.payload.pull_request.number,
-              context.payload.pull_request.head.sha,
-            );
+            await require('./.github/scripts/cmp-e2e-gate.js').start(github, context);
+
+  run:
+    name: ▶️ Run QA tests
+    runs-on: ubuntu-latest
+    outputs:
+      go: ${{ steps.act.outputs.result }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Start the QA tests when this job is re-run
+        id: act
+        uses: actions/github-script@v7
+        with:
+          retries: 5
+          result-encoding: string
+          script: |
+            return await require('./.github/scripts/cmp-e2e-gate.js').act(github, context, core, 'run');
+
+  skip:
+    name: ⏭️ Skip QA tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Skip the QA tests when this job is re-run
+        uses: actions/github-script@v7
+        with:
+          retries: 5
+          script: |
+            await require('./.github/scripts/cmp-e2e-gate.js').act(github, context, core, 'skip');
+
+  accept:
+    name: ✅ Accept failed results
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Accept failed results when this job is re-run
+        uses: actions/github-script@v7
+        with:
+          retries: 5
+          script: |
+            await require('./.github/scripts/cmp-e2e-gate.js').act(github, context, core, 'accept');
+
+  prepare:
+    name: Select cases
+    needs: run
+    if: needs.run.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      cases: ${{ steps.select.outputs.cases }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select cases
+        id: select
+        run: echo "cases=$(jq -c 'keys' fake-results.json)" >> "$GITHUB_OUTPUT"
+
+  case:
+    name: case ${{ matrix.case }}
+    needs: [run, prepare]
+    if: needs.run.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(needs.prepare.outputs.cases) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Show the case as running
+        # Updating the comment must never change the case result.
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          retries: 5
+          script: |
+            await require('./.github/scripts/cmp-e2e-gate.js').refresh(github, context);
+      - name: Fake e2e case
+        env:
+          CASE: ${{ matrix.case }}
+          RUN_ATTEMPT: ${{ needs.run.outputs.attempt }}
+        run: |
+          result=$(jq -r --arg name "$CASE" '.[$name].result' fake-results.json)
+          seconds=$(jq -r --arg name "$CASE" '.[$name].seconds' fake-results.json)
+          echo "Running $CASE for $seconds seconds; configured result: $result (attempt $GITHUB_RUN_ATTEMPT, run started in attempt $RUN_ATTEMPT)"
+          sleep "$seconds"
+          if [[ "$result" == pass || ( "$result" == flaky && "$GITHUB_RUN_ATTEMPT" != "$RUN_ATTEMPT" ) ]]; then
+            echo 'PASS'
+          else
+            echo 'FAIL'
+            exit 1
+          fi
+      - name: Update the gate comment
+        if: always()
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          retries: 5
+          script: |
+            await require('./.github/scripts/cmp-e2e-gate.js').refresh(github, context);
+
+  report:
+    name: Report
+    needs: [run, case]
+    if: always() && needs.run.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set the gate from the case results
+        uses: actions/github-script@v7
+        with:
+          retries: 5
+          script: |
+            await require('./.github/scripts/cmp-e2e-gate.js').report(github, context);
