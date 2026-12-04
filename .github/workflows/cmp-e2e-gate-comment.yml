@@ -1,0 +1,129 @@
+name: CMP e2e gate actions
+
+on:
+  issue_comment:
+    types: [edited]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+  statuses: write
+
+concurrency:
+  group: cmp-e2e-gate-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+env:
+  # The demo has one account, so it may pass its own PR. Set to 'false' to require a second person.
+  ALLOW_SELF_PASS: 'true'
+
+jobs:
+  decide:
+    name: Read the ticked box
+    if: >-
+      github.event.issue.pull_request
+      && github.event.comment.user.login == 'github-actions[bot]'
+      && contains(github.event.comment.body, '<!-- cmp-e2e-gate')
+    runs-on: ubuntu-latest
+    outputs:
+      action: ${{ steps.decide.outputs.action }}
+      sha: ${{ steps.decide.outputs.sha }}
+    steps:
+      - name: Checkout the gate script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Check the request and update the gate
+        id: decide
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const gate = require('./.github/scripts/cmp-e2e-gate.js');
+            const comment = context.payload.comment;
+            const previous = (context.payload.changes && context.payload.changes.body && context.payload.changes.body.from) || '';
+            const choice = gate.ticked(comment.body, previous);
+            if (!choice) {
+              return;
+            }
+            const number = context.payload.issue.number;
+            const actor = context.actor;
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+            const sha = gate.commentSha(comment.body);
+            const boxes = [gate.RUN, gate.PASS];
+            const refuse = async (reason) => {
+              await gate.updateComment(github, context, comment.id, gate.render(sha, [reason], boxes));
+            };
+            if (sha !== pr.head.sha) {
+              await refuse(`This comment is for an older commit. Use the newest gate comment for \`${pr.head.sha.slice(0, 7)}\`.`);
+              return;
+            }
+            const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo,
+              username: actor,
+            });
+            if (!['admin', 'maintain', 'write'].includes(access.permission)) {
+              await refuse(`@${actor} needs write access to use the gate.`);
+              return;
+            }
+            if (choice === 'pass' && actor === pr.user.login && process.env.ALLOW_SELF_PASS !== 'true') {
+              await refuse(`**Pass manually** needs someone other than the PR author, @${actor}.`);
+              return;
+            }
+            if (choice === 'run') {
+              await gate.setStatus(github, context, sha, 'pending', `Running on QA, started by ${actor}.`);
+              await gate.updateComment(github, context, comment.id, gate.render(sha, [
+                `QA run for \`${sha.slice(0, 7)}\` started by @${actor}. [Follow the run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}).`,
+              ], []));
+              core.setOutput('action', 'run');
+              core.setOutput('sha', sha);
+              return;
+            }
+            const failed = (await gate.currentState(github, context, sha)) === 'failure';
+            const verb = failed ? 'Failed results accepted' : 'QA run skipped';
+            await gate.setStatus(github, context, sha, 'success', `${verb} by ${actor}.`);
+            await gate.updateComment(github, context, comment.id, gate.render(sha, [
+              `**Passed manually** for \`${sha.slice(0, 7)}\`: ${verb.toLowerCase()} by @${actor}.`,
+            ], []));
+
+  run:
+    name: Run on QA
+    needs: decide
+    if: needs.decide.outputs.action == 'run'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the PR commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.decide.outputs.sha }}
+          persist-credentials: false
+      - name: Fake e2e run
+        id: fake
+        run: |
+          sleep 20
+          echo "result=$(cat fake-result.txt)" >> "$GITHUB_OUTPUT"
+      - name: Checkout the gate script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          path: gate
+          persist-credentials: false
+      - name: Report the result
+        uses: actions/github-script@v7
+        env:
+          RESULT: ${{ steps.fake.outputs.result }}
+          SHA: ${{ needs.decide.outputs.sha }}
+        with:
+          script: |
+            const gate = require('./gate/.github/scripts/cmp-e2e-gate.js');
+            const sha = process.env.SHA;
+            const passed = process.env.RESULT === 'pass';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            await gate.setStatus(github, context, sha, passed ? 'success' : 'failure', passed
+              ? 'All QA scenarios passed.'
+              : 'Some QA scenarios failed. Fix them, or tick Pass manually after review.');
+            await gate.updateComment(github, context, context.payload.comment.id, gate.render(sha, [
+              `**QA run ${passed ? 'passed' : 'failed'}** for \`${sha.slice(0, 7)}\`, started by @${context.actor}. [Run and evidence](${runUrl}).`,
+              ...(passed ? [] : ['', 'In the real workflow this lists every failed case. Re-run, or accept the results after review.']),
+            ], passed ? [] : [gate.RUN, gate.PASS]));
