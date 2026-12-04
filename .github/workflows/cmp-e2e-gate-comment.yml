@@ -36,6 +36,7 @@ jobs:
       - name: Check the request and act
         uses: actions/github-script@v7
         with:
+          retries: 5
           script: |
             const gate = require('./.github/scripts/cmp-e2e-gate.js');
             const comment = context.payload.comment;

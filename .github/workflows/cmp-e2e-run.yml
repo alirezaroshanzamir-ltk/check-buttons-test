@@ -45,8 +45,10 @@ jobs:
         id: select
         run: echo "cases=$(jq -c 'keys' pr/fake-results.json)" >> "$GITHUB_OUTPUT"
       - name: Show the run in the gate comment
+        continue-on-error: true
         uses: actions/github-script@v7
         with:
+          retries: 5
           script: |
             const gate = require('./.github/scripts/cmp-e2e-gate.js');
             await gate.refreshFromRun(github, context, Number('${{ inputs.comment_id }}'), '${{ inputs.sha }}');
@@ -65,8 +67,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Show the case as running
+        # Updating the comment must never change the case result.
+        continue-on-error: true
         uses: actions/github-script@v7
         with:
+          retries: 5
           script: |
             const gate = require('./.github/scripts/cmp-e2e-gate.js');
             await gate.refreshFromRun(github, context, Number('${{ inputs.comment_id }}'), '${{ inputs.sha }}');
@@ -92,8 +97,10 @@ jobs:
           fi
       - name: Update the gate comment
         if: always()
+        continue-on-error: true
         uses: actions/github-script@v7
         with:
+          retries: 5
           script: |
             const gate = require('./.github/scripts/cmp-e2e-gate.js');
             await gate.refreshFromRun(github, context, Number('${{ inputs.comment_id }}'), '${{ inputs.sha }}');
@@ -111,6 +118,7 @@ jobs:
       - name: Show the final result
         uses: actions/github-script@v7
         with:
+          retries: 5
           script: |
             const gate = require('./.github/scripts/cmp-e2e-gate.js');
             await gate.refreshFromRun(github, context, Number('${{ inputs.comment_id }}'), '${{ inputs.sha }}');
