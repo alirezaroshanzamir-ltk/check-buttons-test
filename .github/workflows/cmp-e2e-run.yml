@@ -1,0 +1,116 @@
+name: CMP e2e QA run
+run-name: CMP e2e QA run for PR #${{ inputs.pr }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+      sha:
+        description: Commit to test
+        required: true
+        type: string
+      comment_id:
+        description: Gate comment to update
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+  pull-requests: write
+  statuses: write
+
+jobs:
+  prepare:
+    name: Select cases
+    runs-on: ubuntu-latest
+    outputs:
+      cases: ${{ steps.select.outputs.cases }}
+    steps:
+      - name: Checkout the gate script
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout the PR commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+          path: pr
+          persist-credentials: false
+      - name: Select cases
+        id: select
+        run: echo "cases=$(jq -c 'keys' pr/fake-results.json)" >> "$GITHUB_OUTPUT"
+      - name: Show the run in the gate comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const gate = require('./.github/scripts/cmp-e2e-gate.js');
+            await gate.refreshFromRun(github, context, Number('${{ inputs.comment_id }}'), '${{ inputs.sha }}');
+
+  case:
+    name: case ${{ matrix.case }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(needs.prepare.outputs.cases) }}
+    steps:
+      - name: Checkout the gate script
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Show the case as running
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const gate = require('./.github/scripts/cmp-e2e-gate.js');
+            await gate.refreshFromRun(github, context, Number('${{ inputs.comment_id }}'), '${{ inputs.sha }}');
+      - name: Checkout the PR commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha }}
+          path: pr
+          persist-credentials: false
+      - name: Fake e2e case
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          result=$(jq -r --arg name "$CASE" '.[$name].result' pr/fake-results.json)
+          seconds=$(jq -r --arg name "$CASE" '.[$name].seconds' pr/fake-results.json)
+          echo "Running $CASE for $seconds seconds; configured result: $result (attempt $GITHUB_RUN_ATTEMPT)"
+          sleep "$seconds"
+          if [[ "$result" == pass || ( "$result" == flaky && "$GITHUB_RUN_ATTEMPT" -gt 1 ) ]]; then
+            echo 'PASS'
+          else
+            echo 'FAIL'
+            exit 1
+          fi
+      - name: Update the gate comment
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const gate = require('./.github/scripts/cmp-e2e-gate.js');
+            await gate.refreshFromRun(github, context, Number('${{ inputs.comment_id }}'), '${{ inputs.sha }}');
+
+  report:
+    name: Report
+    needs: case
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the gate script
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Show the final result
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const gate = require('./.github/scripts/cmp-e2e-gate.js');
+            await gate.refreshFromRun(github, context, Number('${{ inputs.comment_id }}'), '${{ inputs.sha }}');
