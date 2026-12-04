@@ -96,7 +96,9 @@ async function loadLive(github, context, sha) {
     ({ data: run } = await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: Number(match[1]) }));
     cases = await latestCases(github, context, run.id);
   }
-  const running = Boolean(run) && run.status !== 'completed';
+  // The report job is the last job of its run, so that run is effectively finished.
+  const reporting = Boolean(run) && run.id === context.runId && process.env.GITHUB_JOB === 'report';
+  const running = Boolean(run) && run.status !== 'completed' && !reporting;
   let phase = statusPhase || 'Waiting';
   let text = status ? status.description : '';
   if (phase === 'Running' && run && !running) {
