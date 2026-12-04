@@ -1,40 +1,113 @@
-name: CMP e2e gate
+name: CMP e2e QA gate
 
 on:
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
+    types: [opened, reopened, synchronize, edited]
 
 permissions:
   actions: write
   contents: read
-  issues: write
   pull-requests: write
   statuses: write
 
-concurrency:
-  group: cmp-e2e-gate-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+env:
+  # The demo has one account, so it may skip its own PR. Set to 'false' to require a second person.
+  ALLOW_SELF_PASS: 'true'
 
 jobs:
-  reset:
-    name: Wait for a QA result
+  control:
+    name: Gate control
     runs-on: ubuntu-latest
+    # Handle one description change at a time so each sees the result of the previous one.
+    concurrency:
+      group: cmp-e2e-gate-control-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    outputs:
+      go: ${{ steps.control.outputs.result }}
     steps:
-      - name: Checkout the gate script
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
-          sparse-checkout: .github/scripts
           persist-credentials: false
-      - name: Reset the gate for this commit
+      - name: Handle the change
+        id: control
+        uses: actions/github-script@v7
+        with:
+          retries: 5
+          result-encoding: string
+          script: |
+            return await require('./.github/scripts/cmp-e2e-gate.js').control(github, context);
+
+  prepare:
+    name: Select cases
+    needs: control
+    if: needs.control.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      cases: ${{ steps.select.outputs.cases }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select cases
+        id: select
+        run: echo "cases=$(jq -c 'keys' fake-results.json)" >> "$GITHUB_OUTPUT"
+
+  case:
+    name: case ${{ matrix.case }}
+    needs: [control, prepare]
+    if: needs.control.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(needs.prepare.outputs.cases) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Show the case as running
+        # Updating the description must never change the case result.
+        continue-on-error: true
         uses: actions/github-script@v7
         with:
           retries: 5
           script: |
-            const gate = require('./.github/scripts/cmp-e2e-gate.js');
-            await gate.resetForCommit(
-              github,
-              context,
-              context.payload.pull_request.number,
-              context.payload.pull_request.head.sha,
-            );
+            await require('./.github/scripts/cmp-e2e-gate.js').refresh(github, context);
+      - name: Fake e2e case
+        env:
+          CASE: ${{ matrix.case }}
+        run: |
+          result=$(jq -r --arg name "$CASE" '.[$name].result' fake-results.json)
+          seconds=$(jq -r --arg name "$CASE" '.[$name].seconds' fake-results.json)
+          echo "Running $CASE for $seconds seconds; configured result: $result (attempt $GITHUB_RUN_ATTEMPT)"
+          sleep "$seconds"
+          if [[ "$result" == pass || ( "$result" == flaky && "$GITHUB_RUN_ATTEMPT" -gt 1 ) ]]; then
+            echo 'PASS'
+          else
+            echo 'FAIL'
+            exit 1
+          fi
+      - name: Update the description
+        if: always()
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          retries: 5
+          script: |
+            await require('./.github/scripts/cmp-e2e-gate.js').refresh(github, context);
+
+  report:
+    name: Report
+    needs: [control, case]
+    if: always() && needs.control.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set the gate from the case results
+        uses: actions/github-script@v7
+        with:
+          retries: 5
+          script: |
+            await require('./.github/scripts/cmp-e2e-gate.js').report(github, context);

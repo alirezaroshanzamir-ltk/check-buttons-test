@@ -1,6 +1,6 @@
 {
-  "draft_gifting_campaign_via_ai-QA-supergoop": {"result": "fail", "seconds": 25},
-  "thumbs_up_down-QA-spanx": {"result": "flaky", "seconds": 15},
-  "understand_performance_via_ai-QA-target": {"result": "pass", "seconds": 20},
-  "view_campaign_performance-QA-l_agence": {"result": "pass", "seconds": 45}
+  "draft_gifting_campaign_via_ai-QA-supergoop": {"result": "fail", "seconds": 4},
+  "thumbs_up_down-QA-spanx": {"result": "flaky", "seconds": 3},
+  "understand_performance_via_ai-QA-target": {"result": "pass", "seconds": 5},
+  "view_campaign_performance-QA-l_agence": {"result": "pass", "seconds": 8}
 }
